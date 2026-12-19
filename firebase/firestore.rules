@@ -1,0 +1,97 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    // Admins are provisioned manually: create a document admins/{uid} in the Firebase console.
+    function isAdmin() { return signedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)); }
+    function ownsShop(shopId) {
+      return signedIn() && get(/databases/$(database)/documents/shops/$(shopId)).data.ownerId == request.auth.uid;
+    }
+
+    match /admins/{id} {
+      allow read: if signedIn() && request.auth.uid == id;
+      allow write: if false;
+    }
+
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+      // New accounts can only ever be customers.
+      allow create: if signedIn() && request.auth.uid == uid && request.resource.data.role == 'customer' && request.resource.data.shopId == null;
+      allow update: if signedIn() && request.auth.uid == uid && (
+        // normal edits: role and shopId cannot change
+        (request.resource.data.role == resource.data.role && request.resource.data.get('shopId', null) == resource.data.get('shopId', null))
+        // customer -> seller only in the same batch that creates the user's own shop
+        || (resource.data.role == 'customer' && request.resource.data.role == 'seller' && request.resource.data.shopId == uid
+            && getAfter(/databases/$(database)/documents/shops/$(uid)).data.ownerId == uid));
+      allow delete: if false;
+    }
+
+    match /shops/{id} {
+      allow read: if resource.data.status == 'active' || (signedIn() && resource.data.ownerId == request.auth.uid) || isAdmin();
+      allow create: if signedIn() && id == request.auth.uid && request.resource.data.ownerId == request.auth.uid && request.resource.data.status == 'active';
+      allow update: if isAdmin() || (signedIn() && resource.data.ownerId == request.auth.uid
+        && request.resource.data.status == resource.data.status && request.resource.data.ownerId == resource.data.ownerId);
+      allow delete: if false;
+    }
+
+    function validDish() {
+      let d = request.resource.data;
+      return d.dishName is string && d.dishName.size() > 0 && d.price is number && d.price > 0
+        && d.servingsAvailable is int && d.servingsAvailable >= 0 && d.type in ['Viand', 'Add-on']
+        && d.isAvailable == (d.servingsAvailable > 0);
+    }
+    match /dishes/{id} {
+      allow read: if true;
+      allow create: if ownsShop(request.resource.data.shopId) && validDish();
+      allow update: if (ownsShop(resource.data.shopId) && request.resource.data.shopId == resource.data.shopId && validDish())
+        // free plan: customers reserve / the app restores servings directly (only stock fields may change)
+        || (signedIn() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['servingsAvailable', 'isAvailable'])
+            && request.resource.data.servingsAvailable is int && request.resource.data.servingsAvailable >= 0
+            && request.resource.data.isAvailable == (request.resource.data.servingsAvailable > 0));
+      allow delete: if ownsShop(resource.data.shopId);
+    }
+
+    match /landmarks/{id} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /orders/{id} {
+      allow read: if signedIn() && (resource.data.customerId == request.auth.uid || ownsShop(resource.data.shopId) || isAdmin());
+      allow create: if signedIn() && request.resource.data.customerId == request.auth.uid
+        && request.resource.data.orderStatus == 'Pending' && request.resource.data.paymentStatus == 'Unverified'
+        && request.resource.data.expiresAt <= request.time + duration.value(20, 'm');
+      allow delete: if false;
+      allow update: if (ownsShop(resource.data.shopId)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['orderStatus', 'paymentStatus', 'pickedUpAt'])
+          && ((resource.data.orderStatus == 'Pending' && request.resource.data.orderStatus == 'Paid'
+                && request.resource.data.paymentStatus == 'Verified' && request.time < resource.data.expiresAt)
+              || (resource.data.orderStatus == 'Paid' && request.resource.data.orderStatus == 'Picked Up')))
+        // auto-cancel after the 15-minute limit (customer or shop owner)
+        || (signedIn() && (resource.data.customerId == request.auth.uid || ownsShop(resource.data.shopId))
+          && resource.data.orderStatus == 'Pending' && request.resource.data.orderStatus == 'Cancelled'
+          && request.time >= resource.data.expiresAt
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['orderStatus', 'cancelledAt', 'servingsRestored']));
+    }
+
+    match /commissionPayments/{id} {
+      allow read: if signedIn() && (resource == null || resource.data.ownerId == request.auth.uid || isAdmin());
+      allow create: if signedIn() && request.resource.data.ownerId == request.auth.uid && request.resource.data.shopId == request.auth.uid
+        && request.resource.data.status == 'To Verify' && id.matches(request.auth.uid + '_.*');
+      allow delete: if false;
+      allow update: if isAdmin() || (signedIn() && resource.data.ownerId == request.auth.uid && resource.data.status == 'Rejected'
+        && request.resource.data.status == 'To Verify' && request.resource.data.ownerId == resource.data.ownerId);
+    }
+
+    match /settings/{id} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    match /landmarkRequests/{id} {
+      allow create: if signedIn() && request.resource.data.sellerId == request.auth.uid && request.resource.data.status == 'Pending';
+      allow read: if signedIn() && (resource.data.sellerId == request.auth.uid || isAdmin());
+      allow update: if isAdmin();
+    }
+  }
+}
